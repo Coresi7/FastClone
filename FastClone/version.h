@@ -15,6 +15,6 @@
 
 namespace fc {
 
-constexpr const char* kFastCloneVersion = "1.0.73";
+constexpr const char* kFastCloneVersion = "1.0.74";
 
 }  // namespace fc

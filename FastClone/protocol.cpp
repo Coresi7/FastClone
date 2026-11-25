@@ -13,11 +13,12 @@ namespace {
 
 constexpr size_t kHeaderSize = 9;
 
-// Sanity ceiling for a single frame's payload. The largest legitimate frame is a file
-// chunk bounded by the tuned chunk size (clamped to <= 64 MiB) and batch-open responses
-// of a few MiB. A desynced read interprets payload bytes as a 32-bit length, which is
-// almost always far larger than this, so it is a cheap, false-positive-safe desync probe.
-constexpr uint32_t kMaxSaneFramePayload = 1024u * 1024u * 1024u;  // 1 GiB
+// Sanity ceiling for a single frame's payload: shared with protocol.h
+// (kMaxSaneFramePayload) so the write-path budget and the desync probe use the same
+// single source of truth. The largest legitimate frame is a file chunk bounded by the
+// tuned chunk size (clamped to <= 64 MiB) and batch-open responses of a few MiB. A
+// desynced read interprets payload bytes as a 32-bit length, which is almost always
+// far larger than this, so it is a cheap, false-positive-safe desync probe.
 
 // Per-thread ring of recently RECEIVED frames (wire order), for desync post-mortem.
 // Each receiving thread (one client recv thread / one server session receiver) owns its
@@ -236,7 +237,7 @@ std::string DescribeRecentFrames() {
     return os.str();
 }
 
-Frame RecvFrame(const SocketHandle& socket) {
+FrameHeader RecvFrameHeader(const SocketHandle& socket) {
     std::array<uint8_t, kHeaderSize> header{};
     RecvAll(socket, header.data(), header.size());
     const uint32_t streamId = static_cast<uint32_t>(header[1]) |
@@ -247,10 +248,9 @@ Frame RecvFrame(const SocketHandle& socket) {
                                 (static_cast<uint32_t>(header[6]) << 8) |
                                 (static_cast<uint32_t>(header[7]) << 16) |
                                 (static_cast<uint32_t>(header[8]) << 24);
-    // Desync probe: if the header byte is not a known type, or the declared payload is
-    // absurd, the stream is misaligned. Fail LOUDLY here (wire order) with the raw header
-    // bytes + per-thread recent-frame history, which pinpoints exactly where alignment
-    // was lost instead of surfacing as a confusing higher-level "unexpected frame".
+    // Desync probe: runs BEFORE any payload allocation (08 §3.2), so a desynced length
+    // never allocates. Same exception text and evidence as the old single-stage
+    // RecvFrame (callers' error handling unchanged).
     if (!IsKnownMsgType(header[0]) || payloadLen > kMaxSaneFramePayload) {
         char hex[3 * kHeaderSize + 1] = {0};
         for (size_t i = 0; i < kHeaderSize; ++i) {
@@ -264,19 +264,32 @@ Frame RecvFrame(const SocketHandle& socket) {
            << " header_hex=[" << hex << "] " << DescribeRecentFrames();
         throw std::runtime_error(os.str());
     }
+    FrameHeader h;
+    h.type = static_cast<MsgType>(header[0]);
+    h.streamId = streamId;
+    h.payloadLen = payloadLen;
+    return h;
+}
+
+Frame RecvFrameBody(const FrameHeader& header, const SocketHandle& socket) {
     Frame frame;
-    frame.type = static_cast<MsgType>(header[0]);
-    frame.streamId = streamId;
-    frame.payload.resize(payloadLen);
-    if (payloadLen > 0) {
+    frame.type = header.type;
+    frame.streamId = header.streamId;
+    frame.payload.resize(header.payloadLen);
+    if (header.payloadLen > 0) {
         RecvAll(socket, frame.payload.data(), frame.payload.size());
     }
-    RecordRecvHistory(header[0], streamId, payloadLen);
+    RecordRecvHistory(static_cast<uint8_t>(header.type), header.streamId, header.payloadLen);
     ++tlRecvFrameIndex;
-    tlRecvByteOffset += static_cast<uint64_t>(kHeaderSize) + payloadLen;
-    g_netBytesRecv.fetch_add(static_cast<uint64_t>(kHeaderSize) + payloadLen,
+    tlRecvByteOffset += static_cast<uint64_t>(kHeaderSize) + header.payloadLen;
+    g_netBytesRecv.fetch_add(static_cast<uint64_t>(kHeaderSize) + header.payloadLen,
                              std::memory_order_relaxed);
     return frame;
+}
+
+Frame RecvFrame(const SocketHandle& socket) {
+    // Compatible wrapper: every existing call site (server / FastCheck) is unchanged.
+    return RecvFrameBody(RecvFrameHeader(socket), socket);
 }
 
 void AppendU16(std::vector<uint8_t>& out, uint16_t value) {

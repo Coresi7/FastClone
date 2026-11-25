@@ -407,6 +407,7 @@ add_executable(FastCloneTests
     tests/test_link_scheduler.cpp
     tests/test_wan_tuning.cpp
     tests/test_write_path_accounting.cpp
+    tests/test_write_budget.cpp
 )
 # CMake build includes test_cli.cpp (RunCliTests is defined); enable its call in test_main.cpp.
 target_compile_definitions(FastCloneTests PRIVATE FASTCLONE_ENABLE_CLI_TESTS)

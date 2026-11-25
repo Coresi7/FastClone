@@ -21,6 +21,7 @@ void RunRouteSelectionTests();
 void RunLinkSchedulerTests();
 void RunWanTuningTests();
 void RunWritePathAccountingTests();
+void RunWriteBudgetTests();  // bigfile-write-path-fix: budget ledger + stream buffer + typed driver
 void RunComparePhaseTests();
 void RunComparePipelineTests();
 void RunProtocolCodecTests();
@@ -67,6 +68,7 @@ int main() {
         RunTest("RunLinkSchedulerTests", RunLinkSchedulerTests);
         RunTest("RunWanTuningTests", RunWanTuningTests);
         RunTest("RunWritePathAccountingTests", RunWritePathAccountingTests);
+        RunTest("RunWriteBudgetTests", RunWriteBudgetTests);
         RunTest("RunComparePhaseTests", RunComparePhaseTests);
         RunTest("RunComparePipelineTests", RunComparePipelineTests);
         RunTest("RunProtocolCodecTests", RunProtocolCodecTests);

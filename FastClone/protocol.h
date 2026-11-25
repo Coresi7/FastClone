@@ -58,6 +58,27 @@ struct Frame {
     std::vector<uint8_t> payload;
 };
 
+// Protocol hard ceiling for a single frame's payload (bigfile-write-path-fix 08 §2.2.1:
+// RecvCap = max(Q, kMaxSaneFramePayload); the write-path budget uses it for the
+// empty-bucket recv escape). Shared here so write_budget.h and RecvFrameHeader use the
+// same single source of truth.
+inline constexpr uint32_t kMaxSaneFramePayload = 1024u * 1024u * 1024u;  // 1 GiB
+
+// Two-stage frame receive (bigfile-write-path-fix 08 §3.2): the header is decoded
+// BEFORE any payload allocation, so the caller can reserve the payload budget
+// atomically (budget.ReserveRecv) before reading the body. The desync probe and the
+// kMaxSaneFramePayload/IsKnownMsgType checks run inside RecvFrameHeader, i.e. ahead of
+// the allocation; RecvFrameBody performs the payload read and the history/counters
+// bookkeeping. RecvFrame(h) == RecvFrameBody(RecvFrameHeader(h)) byte-for-byte, so
+// existing call sites (server / FastCheck) are unchanged.
+struct FrameHeader {
+    MsgType type = MsgType::Error;
+    uint32_t streamId = 0;
+    uint32_t payloadLen = 0;
+};
+FrameHeader RecvFrameHeader(const SocketHandle& socket);
+Frame RecvFrameBody(const FrameHeader& header, const SocketHandle& socket);
+
 void SendFrame(const SocketHandle& socket, const Frame& frame);
 void SendFrameBatch(const SocketHandle& socket, const std::vector<Frame>& frames);
 void AppendEncodedFrame(std::vector<uint8_t>& out, const Frame& frame);

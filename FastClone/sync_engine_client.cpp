@@ -6,6 +6,7 @@
 #include "local_probe.h"    // unify-probe-extra-shared: shared probe + DirProbeCache
 #include "task_queue_shutdown.h"  // ci-once-multi-test-budget 59 §3.1: locked stop/cap writes
 #include "write_path_accounting.h"
+#include "write_budget.h"  // bigfile-write-path-fix: FrameBudget / StreamWriteBuffer / WriteProgressClock
 
 #include <shared_mutex>
 
@@ -492,10 +493,12 @@ std::vector<EstablishedLink> EstablishAuxiliaryConnections(const CliOptions& opt
 
 struct DownloadState {
     // unbuffered-writes FR-05/AC-06: single-file download content is written through the unified
-    // disk IO driver (no std::ofstream). `writeBuffer` holds not-yet-submitted bytes; full aligned
-    // driver-chunks are submitted as FileChunks arrive, the sub-chunk tail on FileEnd.
+    // disk IO driver (no std::ofstream). bigfile-write-path-fix: `streamBuf` (ONE vector + cursor,
+    // fc::io::StreamWriteBuffer) replaces the erase-front writeBuffer -- chunks are submitted from
+    // the buffer in place, the <chunk tail compacts once per frame, and its size is hard-bounded
+    // at maxFrame+chunk (a rejected full chunk is retried inside the sink, never left buffered).
     std::string relPath;
-    std::vector<uint8_t> writeBuffer;
+    fc::io::StreamWriteBuffer streamBuf;
     uint64_t fileId = 0;          // driver write handle (0 => not open / failed)
     uint64_t nextWriteOffset = 0;  // offset of the next write op (== bytes already submitted)
     uint32_t submittedWrites = 0;
@@ -1101,6 +1104,10 @@ int RunClient(const CliOptions& options) {
     std::mutex ioResultMu;
     std::deque<IoWriteResult> ioResults;
     std::atomic<bool> ioStop = false;
+    // Set by a whole-file write worker that bailed with write ops still in flight
+    // (session stop / driver stall). The main ioResults drain turns it into a
+    // session-level throw so the file is NOT retried on the same wedged path.
+    std::atomic<bool> writeAbort = false;
     std::atomic<uint64_t> ioInFlightBytes = 0;
     // unbuffered-writes FR-09/D-05: bytes submitted to the unified driver's WRITE queue but not yet
     // reaped as completions (single-file streaming + delta copy/range + batch whole-file). Added on
@@ -1328,9 +1335,29 @@ int RunClient(const CliOptions& options) {
 
     // Incoming frames carry their originating connId so the main loop can demux transfer
     // streams per connection (design section 7.5). All lanes share one queue + worker pool.
+    // bigfile-write-path-fix: the payload-budget Lease is declared FIRST so destruction
+    // frees the payload before the ledger bytes return (same order on every unwind: the
+    // queued frames, the manifestBatch, and the recv-thread stack). The custom move
+    // assignment restores that order under reuse -- the default member-wise assign would
+    // release the old lease while the old payload still holds its memory.
     struct IncomingFrame {
+        fc::io::FrameBudget::Lease lease;
         uint32_t connId = 0;
         Frame frame;
+        IncomingFrame() = default;
+        IncomingFrame(uint32_t cid, Frame&& f, fc::io::FrameBudget::Lease&& l) noexcept
+            : lease(std::move(l)), connId(cid), frame(std::move(f)) {}
+        IncomingFrame(IncomingFrame&& other) noexcept
+            : lease(std::move(other.lease)), connId(other.connId), frame(std::move(other.frame)) {}
+        IncomingFrame& operator=(IncomingFrame&& other) noexcept {
+            if (this != &other) {
+                std::vector<uint8_t>().swap(frame.payload);  // free old payload FIRST
+                lease = std::move(other.lease);
+                connId = other.connId;
+                frame = std::move(other.frame);
+            }
+            return *this;
+        }
     };
     std::mutex incomingMu;
     std::condition_variable incomingDataCv;
@@ -1364,6 +1391,21 @@ int RunClient(const CliOptions& options) {
     // W-03/FR-08 signal: incremented (recv thread) every time recv backpressure actually sleeps, so
     // the active-cap controller can tell whether the receive side stalled during a sampling window.
     std::atomic<uint64_t> backpressureSleepCount{0};
+    // bigfile-write-path-fix: hard receive-side payload ledger. Capacity = max(256 MiB,
+    // configured queued-file budget), clamped by FrameBudget to its 5 GiB ceiling. Counts
+    // ONLY actual payload memory of received frames (incomingQueuedBytes below keeps its
+    // old wire-bytes diagnostic meaning); acquired BEFORE the body read via the two-stage
+    // RecvFrameHeader/RecvFrameBody split, released by the main loop AFTER it frees the
+    // payload. The blocking Acquire has its own mutex/CV (never waits under incomingMu, is
+    // not the recv pressure CV). Every receiver-stop site goes through stopReceivers() so
+    // each join path observes BOTH recvStop and the budget's stopped latch.
+    fc::io::FrameBudget recvBudget(
+        std::max<uint64_t>(fc::io::FrameBudget::kDefaultCapacityBytes, options.queuedFileSizeBytes));
+    auto stopReceivers = [&]() {
+        recvStop.store(true);
+        recvBudget.Stop();
+        incomingDataCv.notify_all();
+    };
     auto applyRecvBackpressure = [&](uint64_t queuedBytesSnapshot) {
         // unbuffered-writes M3/FR-09/FR-10/D-05: throttle recv against the SINGLE budget = network
         // receive queue + write-pool buffered bytes + bytes outstanding in the driver write queue,
@@ -1425,7 +1467,30 @@ int RunClient(const CliOptions& options) {
                 };
 
                 while (!recvStop.load()) {
-                    Frame f = RecvFrame(conn->socket);
+                    // bigfile-write-path-fix (two-stage receive): decode the header BEFORE any
+                    // payload allocation, then reserve the payload bytes in the ledger before
+                    // reading the body. Try non-blocking first: a full ledger flushes the
+                    // (possibly under-batch) manifest batch once, then blocks -- flushing on
+                    // every header would destroy manifest batching throughput.
+                    const FrameHeader hdr = RecvFrameHeader(conn->socket);
+                    std::optional<fc::io::FrameBudget::Lease> lease =
+                        recvBudget.TryAcquire(hdr.payloadLen);
+                    if (!lease.has_value()) {
+                        flushManifestBatch();
+                        lease = recvBudget.Acquire(hdr.payloadLen);
+                        if (!lease.has_value()) {
+                            break;  // stopped while waiting: exit quietly, nothing allocated
+                        }
+                    }
+                    // Declaration order: the lease BEFORE the frame, so an exception unwinding
+                    // this stack frees the payload buffer before the lease returns its bytes.
+                    Frame f;
+                    try {
+                        f = RecvFrameBody(hdr, conn->socket);
+                    } catch (...) {
+                        lease->Reset();
+                        throw;
+                    }
                     switch (f.type) {
                         case MsgType::ManifestEntry:
                         case MsgType::ManifestProgress:
@@ -1458,7 +1523,8 @@ int RunClient(const CliOptions& options) {
                     if (isManifestFrame(f.type)) {
                         const bool forceFlush = (f.type == MsgType::ManifestEnd);
                         manifestBatchBytes += frameWireBytes(f);
-                        manifestBatch.push_back(IncomingFrame{conn->connId, std::move(f)});
+                        manifestBatch.push_back(
+                            IncomingFrame{conn->connId, std::move(f), std::move(*lease)});
                         if (forceFlush || manifestBatch.size() >= kRecvManifestBatchFrames ||
                             manifestBatchBytes >= kRecvManifestBatchBytes) {
                             flushManifestBatch();
@@ -1468,7 +1534,8 @@ int RunClient(const CliOptions& options) {
                         uint64_t queuedBytesSnapshot = 0;
                         {
                             std::lock_guard<std::mutex> lock(incomingMu);
-                            incomingPriorityFrames.push_back(IncomingFrame{conn->connId, std::move(f)});
+                            incomingPriorityFrames.push_back(
+                                IncomingFrame{conn->connId, std::move(f), std::move(*lease)});
                             incomingQueuedBytes += frameWireBytes(incomingPriorityFrames.back().frame);
                             queuedBytesSnapshot = incomingQueuedBytes;
                         }
@@ -1839,10 +1906,18 @@ int RunClient(const CliOptions& options) {
         uint64_t off = 0;
         uint32_t inflight = 0;
         std::vector<fc::io::IoCompletion> comps;
+        // Bounded, stop-aware window loop. Only REAL written bytes (Ok completions)
+        // renew the clock -- an accepted submit is not write progress. recvStop
+        // (session teardown) stops submitting; ioStop (normal shutdown join) does
+        // NOT stop it: accepted tasks drain to completion, mirroring the pool's
+        // shutdown drain that ignores the active cap.
+        fc::io::WriteProgressClock clock{std::chrono::milliseconds(g_idleTimeoutMs)};
+        clock.Arm();
         // Loop until every submitted op has been reaped (even after an error): closing while ops are
         // in flight would leak driverWriteOutstandingBytes (FR-09). Stop SUBMITTING new ops on error.
         while (off < sz || inflight > 0) {
-            while (ok && off < sz && inflight < kWindow) {
+            const bool sessionStopping = recvStop.load(std::memory_order_relaxed);
+            while (ok && !sessionStopping && off < sz && inflight < kWindow) {
                 const uint32_t len = static_cast<uint32_t>(std::min<uint64_t>(chunk, sz - off));
                 std::vector<fc::io::IoRequest> one(1);
                 one[0].kind = fc::io::OpKind::Write;
@@ -1861,18 +1936,43 @@ int RunClient(const CliOptions& options) {
             }
             comps.clear();
             clientDriver.drainCompletionsForFile(fid, comps);
-            if (comps.empty()) {
+            if (comps.empty() && !sessionStopping) {
                 clientDriver.waitForFile(fid, 1000);
                 clientDriver.drainCompletionsForFile(fid, comps);
             }
+            uint64_t writtenBytes = 0;
             for (const fc::io::IoCompletion& c : comps) {
                 if (inflight > 0) {
                     --inflight;
                 }
+                writtenBytes += (c.status == fc::io::IoStatus::Ok) ? c.transferred : 0;
                 driverWriteOutstandingBytes.fetch_sub(c.requested, std::memory_order_relaxed);
-                if (c.status == fc::io::IoStatus::Error || c.transferred != c.requested) {
+                if (c.status != fc::io::IoStatus::Ok || c.transferred != c.requested) {
                     ok = false;
                 }
+            }
+            if (writtenBytes > 0) {
+                clock.Observe(writtenBytes);
+            }
+            if (!ok && inflight == 0) {
+                break;  // all submitted ops settled with a failure: settle + close below
+            }
+            if (sessionStopping && comps.empty()) {
+                // Teardown: return WITHOUT closing -- the session catch joins the workers
+                // and the driver destructor owns the open handle (cancelling in-flight OS
+                // ops is a real, out-of-scope boundary). Unsettled ops additionally raise
+                // writeAbort so the main ioResults drain fails the session instead of
+                // retrying this path.
+                if (inflight > 0) {
+                    writeAbort.store(true, std::memory_order_release);
+                }
+                return false;
+            }
+            if (clock.Expired() && comps.empty()) {
+                // Driver stalled and will not complete in-flight ops: same rule as stop
+                // (no close; writeAbort fails the session in the main drain).
+                writeAbort.store(true, std::memory_order_release);
+                return false;
             }
         }
         // W-01/FR-01/FR-02/B7: on a successful content write, record the mtime so it is stamped on
@@ -1888,32 +1988,40 @@ int RunClient(const CliOptions& options) {
         return ok && closeOk;
     };
 
-    // unbuffered-writes C8 (section 3.4/section 3.5): reap + account WRITE completions for ONE driver file handle.
-    // Advances `completed`, drops the outstanding-bytes budget by each op's requested length and
-    // latches `writeError` on any short write / error. Non-blocking; the per-file completion gate
-    // loops with waitForFile.
-    auto reapDriverWrites = [&](uint64_t fileId, uint32_t& completed, bool& writeError) {
+    // Reap + account WRITE completions for ONE driver file handle. Advances `completed`
+    // and drops the outstanding-bytes budget by each op's REQUESTED length (the budget
+    // is charged on submit, so it is released on request -- original semantics, also for
+    // a failed op). Returns the REAL written bytes (Ok completions only) for the callers'
+    // progress clocks; a failed completion contributes zero. Latches `writeError` on any
+    // non-Ok status (Error/Cancelled/Eof -- also when requested == 0) or short write.
+    // Non-blocking; the per-file completion gate loops with waitForFile.
+    auto reapDriverWrites = [&](uint64_t fileId, uint32_t& completed, bool& writeError) -> uint64_t {
         if (fileId == 0) {
-            return;
+            return 0;
         }
         std::vector<fc::io::IoCompletion> comps;
         clientDriver.drainCompletionsForFile(fileId, comps);
+        uint64_t writtenBytes = 0;
         for (const fc::io::IoCompletion& c : comps) {
             ++completed;
+            writtenBytes += (c.status == fc::io::IoStatus::Ok) ? c.transferred : 0;
             driverWriteOutstandingBytes.fetch_sub(c.requested, std::memory_order_relaxed);
-            if (c.status == fc::io::IoStatus::Error || c.transferred != c.requested) {
+            if (c.status != fc::io::IoStatus::Ok || c.transferred != c.requested) {
                 writeError = true;
             }
         }
+        return writtenBytes;
     };
 
-    // Submit ONE write op. When `blocking` (final flush / delta finalize) it retries until accepted,
-    // reaping completions to make room; otherwise returns false on a full write queue so the main
-    // loop keeps the bytes buffered and retries next frame (R-02, no control-plane stall). On accept
-    // it charges driverWriteOutstandingBytes (+len) and bumps `submitted`.
+    // Submit ONE write op, retrying a full write queue until accepted (reaping
+    // completions to make room). On accept it charges driverWriteOutstandingBytes
+    // (+len) and bumps `submitted`. false = stop, stall, or a reaped write error:
+    // the caller's failure path takes over.
     auto submitDriverWrite = [&](uint64_t fileId, uint64_t offset, const uint8_t* src, uint32_t len,
-                                 bool blocking, uint32_t& submitted, uint32_t& completed,
+                                 uint32_t& submitted, uint32_t& completed,
                                  bool& writeError) -> bool {
+        fc::io::WriteProgressClock clock{std::chrono::milliseconds(g_idleTimeoutMs)};
+        clock.Arm();
         std::vector<fc::io::IoRequest> one(1);
         one[0].kind = fc::io::OpKind::Write;
         one[0].fileId = fileId;
@@ -1922,29 +2030,66 @@ int RunClient(const CliOptions& options) {
         one[0].userTag = offset;
         one[0].data.assign(src, src + len);
         for (;;) {
+            // Stop check BEFORE every attempt: a session teardown must not spin
+            // (submit + wait + submit ...) against a full queue while holding the
+            // caller's buffer.
+            if (ioStop.load(std::memory_order_relaxed) || recvStop.load(std::memory_order_relaxed)) {
+                return false;
+            }
             if (clientDriver.submit(one) == 1) {
                 driverWriteOutstandingBytes.fetch_add(len, std::memory_order_relaxed);
                 ++submitted;
                 return true;
             }
-            if (!blocking) {
-                return false;  // queue full: keep bytes buffered, retry later
+            // Queue full: reap completions to make room. Only REAL written bytes renew
+            // the clock; an accepted submit is not write progress.
+            const uint64_t written = reapDriverWrites(fileId, completed, writeError);
+            if (written > 0) {
+                clock.Observe(written);
             }
-            reapDriverWrites(fileId, completed, writeError);
-            clientDriver.waitForFile(fileId, 1000);
+            if (writeError) {
+                return false;  // reaped write error: stop submitting immediately
+            }
+            if (clock.Expired()) {
+                // No written bytes for the idle limit (0 disables): the driver is
+                // stalled; latch the error and let the caller's failure path run.
+                writeError = true;
+                return false;
+            }
+            clientDriver.waitForFile(fileId, 20);  // 20 ms: stop/stall flags observed promptly
         }
     };
 
-    // Per-file write completion gate (FR-08 / D-06): block until every submitted write for `fileId`
-    // has been reaped, so finalize/verify/close never race a still-in-flight write. Converges
-    // because the driver + backend workers drain independently of recv/main loop (R-03).
+    // Per-file write completion gate: block until every submitted write for `fileId`
+    // has been reaped, so finalize/verify/close never race a still-in-flight write.
+    // Returns ONLY when completed >= submitted. On a session stop or a stall with ops
+    // still pending it THROWS to the session catch -- a caller must not close the
+    // handle or retry the same path while writes are unsettled (the catch joins the
+    // workers and the driver destructor owns the still-open handle; cancelling
+    // in-flight OS ops is a real, out-of-scope boundary). Main-thread call sites only.
     auto drainFileWritesToCompletion = [&](uint64_t fileId, uint32_t submitted, uint32_t& completed,
                                            bool& writeError) {
+        fc::io::WriteProgressClock clock{std::chrono::milliseconds(g_idleTimeoutMs)};
+        clock.Arm();
         while (completed < submitted) {
-            reapDriverWrites(fileId, completed, writeError);
-            if (completed < submitted) {
-                clientDriver.waitForFile(fileId, 1000);
+            const uint64_t written = reapDriverWrites(fileId, completed, writeError);
+            if (written > 0) {
+                clock.Observe(written);
             }
+            if (completed >= submitted) {
+                break;
+            }
+            if (ioStop.load(std::memory_order_relaxed) || recvStop.load(std::memory_order_relaxed)) {
+                throw std::runtime_error("file writes unsettled at session stop (fileId=" +
+                                         std::to_string(fileId) + ")");
+            }
+            if (clock.Expired()) {
+                writeError = true;
+                throw std::runtime_error(
+                    "file write drain stalled: no written bytes for " +
+                    std::to_string(g_idleTimeoutMs) + " ms (fileId=" + std::to_string(fileId) + ")");
+            }
+            clientDriver.waitForFile(fileId, 20);
         }
     };
 
@@ -2061,7 +2206,12 @@ int RunClient(const CliOptions& options) {
                                   << " ok=" << (ok ? 1 : 0)
                                   << std::endl;
                     }
-                    ioInFlightBytes.fetch_sub(t.data.size(), std::memory_order_relaxed);
+                    // bigfile-write-path-fix: free the completed payload allocation BEFORE
+                    // returning the bytes to the in-flight budget, so ioInFlightBytes never
+                    // under-counts live memory (the old code kept every completed payload
+                    // alive in the worker's task object until slot release).
+                    std::vector<uint8_t>().swap(t.data);
+                    ioInFlightBytes.fetch_sub(bytes, std::memory_order_relaxed);
                     // W-03/FR-08: enqueue->complete latency for the controller (0 enqueue == unset).
                     const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                               std::chrono::steady_clock::now().time_since_epoch())
@@ -2472,7 +2622,11 @@ int RunClient(const CliOptions& options) {
                 } else {
                     const uint32_t sid = conn->nextStreamId++;
                     const uint64_t key = streamKey(conn->connId, sid);
-                    d.writeBuffer.reserve(downloadFlushThreshold);
+                    d.streamBuf = fc::io::StreamWriteBuffer(
+                        clientDriver.config().chunkBytes == 0
+                            ? (1u << 20)
+                            : clientDriver.config().chunkBytes,
+                        /*maxFrameBytes=*/ 64ULL * 1024ULL * 1024ULL);  // server chunk clamp <= 64 MiB
                     activeDownloads.emplace(key, std::move(d));
                     streamToPath.emplace(key, rel);
                     try {
@@ -2505,30 +2659,31 @@ int RunClient(const CliOptions& options) {
 
     // unbuffered-writes FR-05: submit buffered single-file bytes to the driver. Full sector-aligned
     // driver-chunks go first (unbuffered fast path); on FileEnd (`flushTail`) the final sub-chunk
-    // tail is flushed too, blocking until accepted. Non-flush submits are best-effort: a full write
-    // queue leaves the remainder buffered for the next frame (R-02, no control-plane stall).
+    // tail is flushed too, waiting until accepted. Full chunks are always submitted
+    // through the blocking sink; only the sub-chunk tail stays buffered for FileEnd.
     auto pumpDownloadWrites = [&](DownloadState& d, bool flushTail) {
         if (d.fileId == 0) {
             return;
         }
-        const uint32_t chunk =
-            clientDriver.config().chunkBytes == 0 ? (1u << 20) : clientDriver.config().chunkBytes;
-        while (d.writeBuffer.size() >= chunk) {
-            if (!submitDriverWrite(d.fileId, d.nextWriteOffset, d.writeBuffer.data(), chunk,
-                                   flushTail, d.submittedWrites, d.completedWrites, d.writeError)) {
-                break;  // queue full (non-flush): keep the remainder buffered, retry next frame
+        // Reap PRIOR submits first: a rejected chunk needs reclaimed completions or a
+        // full driver queue never frees up. This was the unbounded-buffer failure mode
+        // (full chunks stayed buffered while FileChunks kept appending).
+        reapDriverWrites(d.fileId, d.completedWrites, d.writeError);
+        // Queue-full is retried INSIDE the sink (submitDriverWrite: reap + 20 ms wait +
+        // stop check), so a full chunk is never left in the buffer when Pump returns.
+        // false = hard error (stop / stall / reaped write error): d.writeError latches
+        // and the FileEnd path skips close/retry on this path.
+        auto sink = [&](const uint8_t* data, uint32_t len) -> bool {
+            const bool accepted =
+                submitDriverWrite(d.fileId, d.nextWriteOffset, data, len,
+                                  d.submittedWrites, d.completedWrites, d.writeError);
+            if (accepted) {
+                d.nextWriteOffset += len;
             }
-            d.nextWriteOffset += chunk;
-            d.writeBuffer.erase(d.writeBuffer.begin(),
-                                d.writeBuffer.begin() + static_cast<std::ptrdiff_t>(chunk));
-            reapDriverWrites(d.fileId, d.completedWrites, d.writeError);
-        }
-        if (flushTail && !d.writeBuffer.empty()) {
-            const uint32_t len = static_cast<uint32_t>(d.writeBuffer.size());
-            submitDriverWrite(d.fileId, d.nextWriteOffset, d.writeBuffer.data(), len,
-                              /*blocking=*/true, d.submittedWrites, d.completedWrites, d.writeError);
-            d.nextWriteOffset += len;
-            d.writeBuffer.clear();
+            return accepted;
+        };
+        if (!d.streamBuf.Pump(sink, flushTail)) {
+            d.writeError = true;
         }
     };
 
@@ -3090,7 +3245,7 @@ int RunClient(const CliOptions& options) {
             // Submit the copy bytes to the temp at their dest offset (blocking so no copy is lost).
             // Unaligned middle fragments fall back to a buffered exact-length write in the backend
             // (D-03) -- adjacent bytes are never clobbered, so the temp stays bit-identical.
-            submitDriverWrite(tempFileId, destOffsetNew, windowBytes, len, /*blocking=*/true,
+            submitDriverWrite(tempFileId, destOffsetNew, windowBytes, len,
                               copySubmitted, copyCompleted, copyWriteError);
         };
 
@@ -3644,7 +3799,7 @@ int RunClient(const CliOptions& options) {
                 throw std::runtime_error("Received chunk for unknown stream");
             }
             DownloadState& d = it->second;
-            d.writeBuffer.insert(d.writeBuffer.end(), frame.payload.begin(), frame.payload.end());
+            d.streamBuf.Append(frame.payload);
             // Submit full aligned driver-chunks as they accumulate; keep the sub-chunk remainder
             // buffered for the FileEnd tail flush (unbuffered-writes FR-05).
             pumpDownloadWrites(d, /*flushTail=*/false);
@@ -3656,8 +3811,10 @@ int RunClient(const CliOptions& options) {
             }
             DownloadState& d = it->second;
             const std::string rel = d.relPath;
-            // Flush the final tail, then gate on every write completing before close/mtime/counter
-            // (FR-08/D-06). closeFile truncates to the exact size (ofstream-trunc-equivalent).
+            // Flush the final tail, then gate on every write completing before close/mtime/counter.
+            // closeFile truncates to the exact size (ofstream-trunc-equivalent). The drain
+            // returns only when every write settled; on stop/stall with writes in flight it
+            // throws to the session catch (no close, no same-path retry while unsettled).
             pumpDownloadWrites(d, /*flushTail=*/true);
             drainFileWritesToCompletion(d.fileId, d.submittedWrites, d.completedWrites, d.writeError);
             const bool writeOk = !d.writeError;
@@ -3703,8 +3860,10 @@ int RunClient(const CliOptions& options) {
             auto itDl = activeDownloads.find(key);
             if (itDl != activeDownloads.end()) {
                 DownloadState& d = itDl->second;
-                d.writeBuffer.clear();
-                // Reap any in-flight writes so driverWriteOutstandingBytes balances, then discard.
+                d.streamBuf.Clear();
+                // Reap any in-flight writes so driverWriteOutstandingBytes balances, then
+                // discard. Unsettled-at-stop/stall throws inside the drain (same rule as
+                // FileEnd): no close, no same-path retry while ops are in flight.
                 drainFileWritesToCompletion(d.fileId, d.submittedWrites, d.completedWrites,
                                             d.writeError);
                 clientDriver.closeFile(d.fileId);
@@ -3775,7 +3934,7 @@ int RunClient(const CliOptions& options) {
                 // the driver (blocking submit so none are dropped), then reap to keep the budget
                 // tight. Unaligned fragments fall back to a buffered exact-length write (D-03).
                 submitDriverWrite(dst.tempFileId, r.destOffset + r.received, frame.payload.data(),
-                                  static_cast<uint32_t>(frame.payload.size()), /*blocking=*/true,
+                                  static_cast<uint32_t>(frame.payload.size()),
                                   dst.submittedWrites, dst.completedWrites, dst.writeError);
                 reapDriverWrites(dst.tempFileId, dst.completedWrites, dst.writeError);
             }
@@ -3864,7 +4023,7 @@ int RunClient(const CliOptions& options) {
             if (itS != fileRangeStates.end() && itS->second.tempFileId != 0 && !frame.payload.empty()) {
                 FileRangeFileState& fst = itS->second;
                 submitDriverWrite(fst.tempFileId, r.destOffset + r.received, frame.payload.data(),
-                                  static_cast<uint32_t>(frame.payload.size()), /*blocking=*/true,
+                                  static_cast<uint32_t>(frame.payload.size()),
                                   fst.submittedWrites, fst.completedWrites, fst.writeError);
                 reapDriverWrites(fst.tempFileId, fst.completedWrites, fst.writeError);
             }
@@ -4371,6 +4530,12 @@ int RunClient(const CliOptions& options) {
                     std::lock_guard<std::mutex> lock(ioResultMu);
                     ioDone.swap(ioResults);
                 }
+                if (writeAbort.load(std::memory_order_acquire)) {
+                    // A whole-file write worker bailed with ops still in flight (session
+                    // stop / driver stall): fail the session instead of retrying the same
+                    // wedged path -- the catch runs the orderly teardown.
+                    throw std::runtime_error("whole-file write aborted with in-flight ops unsettled");
+                }
                 for (auto& r : ioDone) {
                     --ioOutstanding;
                     // Pure accounting (write_path_accounting.h): a finished file bumps
@@ -4396,7 +4561,16 @@ int RunClient(const CliOptions& options) {
                         transferRetryCounts.erase(r.relPath);
                     } else {
                         ++writeFailuresTotal;
-                        retryOrFail(r.relPath);
+                        if (ioStop.load(std::memory_order_relaxed) ||
+                            recvStop.load(std::memory_order_relaxed)) {
+                            // bigfile-write-path-fix: a write that failed BECAUSE the session
+                            // is stopping must not requeue the SAME path (the reconnect would
+                            // reopen/truncate it while ops may be unsettled); mark failed.
+                            markTransferFailed(r.relPath);
+                            transferRetryCounts.erase(r.relPath);
+                        } else {
+                            retryOrFail(r.relPath);
+                        }
                     }
                     PrintClientCounters(enumerated, compared, unchanged, failed, transferred, deleted, pool.size(),
                                         lastEnum, lastCompared, lastUnchanged, lastFailed, lastTransferred, lastDeleted);
@@ -4577,8 +4751,9 @@ int RunClient(const CliOptions& options) {
                     // recvStop stays a bare store: recv threads block in RecvFrame(), never
                     // on a cv predicate reading recvStop; they are woken by ShutdownBoth
                     // below (59 D-03). Do NOT take incomingMu here (errc 36 hazard, 4786-4811).
-                    recvStop.store(true);
-                    incomingDataCv.notify_all();
+                    // bigfile-write-path-fix: stopReceivers() also latches the receive
+                    // budget, waking any lane blocked in budget Acquire().
+                    stopReceivers();
                     for (auto& cptr : pool) {
                         const int rc = ShutdownBothRc(cptr->socket);
                         std::cerr << "[recv] shutdown conn=" << cptr->connId << " rc=" << rc << std::endl;
@@ -4789,11 +4964,21 @@ int RunClient(const CliOptions& options) {
                 kDrainBudget = std::max<size_t>(kDrainBudget, frameBudget);
                 const size_t kPriorityBudget = (kDrainBudget * 3) / 4;
                 const size_t prioCount = std::min<size_t>(incomingPriorityFrames.size(), kPriorityBudget);
+                // bigfile-write-path-fix: byte cap on the drained batch (16 MiB/round) so a
+                // flood of large priority frames cannot bury the loop's other duties; the
+                // FIRST huge frame of a round is always allowed through, so a single large
+                // chunk never head-of-line-blocks behind the cap.
+                constexpr uint64_t kReadyFrameBytesCap = 16ULL * 1024ULL * 1024ULL;
+                uint64_t drainedBytes = 0;
                 for (size_t i = 0; i < prioCount; ++i) {
+                    const uint64_t sz = frameWireBytes(incomingPriorityFrames.front().frame);
+                    if (drainedBytes > 0 && drainedBytes + sz > kReadyFrameBytesCap) {
+                        break;
+                    }
                     IncomingFrame frame = std::move(incomingPriorityFrames.front());
                     incomingPriorityFrames.pop_front();
-                    const uint64_t sz = frameWireBytes(frame.frame);
                     incomingQueuedBytes = (incomingQueuedBytes >= sz) ? (incomingQueuedBytes - sz) : 0;
+                    drainedBytes += sz;
                     readyFrames.push_back(std::move(frame));
                 }
                 // While ingest is paused, only priority frames (file/hash) are pulled;
@@ -4802,10 +4987,14 @@ int RunClient(const CliOptions& options) {
                     const size_t remaining = kDrainBudget - readyFrames.size();
                     const size_t manifestCount = std::min<size_t>(incomingManifestFrames.size(), remaining);
                     for (size_t i = 0; i < manifestCount; ++i) {
+                        const uint64_t sz = frameWireBytes(incomingManifestFrames.front().frame);
+                        if (drainedBytes > 0 && drainedBytes + sz > kReadyFrameBytesCap) {
+                            break;
+                        }
                         IncomingFrame frame = std::move(incomingManifestFrames.front());
                         incomingManifestFrames.pop_front();
-                        const uint64_t sz = frameWireBytes(frame.frame);
                         incomingQueuedBytes = (incomingQueuedBytes >= sz) ? (incomingQueuedBytes - sz) : 0;
+                        drainedBytes += sz;
                         readyFrames.push_back(std::move(frame));
                     }
                 }
@@ -4856,6 +5045,15 @@ int RunClient(const CliOptions& options) {
             for (auto& rf : readyFrames) {
                 processIncomingFrame(rf.connId, rf.frame);
             }
+            // bigfile-write-path-fix: single release point for EVERY drained frame type
+            // (manifest, priority, dropped/unknown all pass through here): genuinely free
+            // the payload, THEN return the bytes to the receive ledger (lease declared
+            // before `frame`, same order). If processIncomingFrame threw, the remaining
+            // frames unwind through ~IncomingFrame in the same order.
+            for (auto& rf : readyFrames) {
+                std::vector<uint8_t>().swap(rf.frame.payload);
+                rf.lease.Reset();
+            }
             // Single lock + notify_all for the whole drained batch (see comment at
             // compareDispatchBuffer): replaces the former per-entry lock/notify.
             flushCompareDispatch();
@@ -4875,8 +5073,9 @@ int RunClient(const CliOptions& options) {
         // recvStop is deliberately NOT in that family (D-03 whitelist): recv threads
         // block inside RecvFrame(), no cv predicate reads recvStop, and their wakeup is
         // the ShutdownBothRc loop right below.
-        recvStop.store(true);
-        incomingDataCv.notify_all();
+        // bigfile-write-path-fix: stopReceivers() also latches the receive budget, waking
+        // any lane blocked in budget Acquire().
+        stopReceivers();
         for (auto& cptr : pool) {
             const int rc = ShutdownBothRc(cptr->socket);
             std::cerr << "[recv] shutdown conn=" << cptr->connId << " rc=" << rc << std::endl;
@@ -5041,8 +5240,8 @@ int RunClient(const CliOptions& options) {
             JoinDiag(w, "client-dir-abort");
         }
         // recvStop: D-03 whitelist (bare store; woken by the ShutdownBothRc loop below).
-        recvStop.store(true);
-        incomingDataCv.notify_all();
+        // bigfile-write-path-fix: stopReceivers() also latches the receive budget.
+        stopReceivers();
         for (auto& cptr : pool) {
             const int rc = ShutdownBothRc(cptr->socket);
             std::cerr << "[recv] shutdown conn=" << cptr->connId << " rc=" << rc << std::endl;
@@ -5159,8 +5358,8 @@ int RunClient(const CliOptions& options) {
         }
     }
     // recvStop: D-03 whitelist (bare store; woken by the ShutdownBothRc loop below).
-    recvStop.store(true);
-    incomingDataCv.notify_all();
+    // bigfile-write-path-fix: stopReceivers() also latches the receive budget.
+    stopReceivers();
     for (auto& cptr : pool) {
         // 59 §3.3: log the immediate shutdown rc per lane (0 = clean SD_BOTH, else the
         // WSA error). Informational single stderr line; no retry, no control-flow change.
