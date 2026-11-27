@@ -420,33 +420,47 @@ void TestRealDriverQueueFullLoop() {
     bool sawQueueFull = false;
     std::vector<uint64_t> acceptedTags;
 
-    for (int i = 0; i < kOps; ++i) {
-        std::vector<fc::io::IoRequest> one(1);
-        one[0].kind = fc::io::OpKind::Write;
-        one[0].fileId = fid;
-        one[0].offset = static_cast<uint64_t>(i) * kChunk;
-        one[0].length = kChunk;
-        one[0].userTag = static_cast<uint64_t>(i);
-        one[0].data.assign(kChunk, static_cast<uint8_t>(i & 0xFF));
-        // The client loop shape: submit; on queue-full reap + waitForFile + retry.
-        for (;;) {
-            if (driver.submit(one) == 1) {
-                outstanding += kChunk;
-                ++submitted;
-                acceptedTags.push_back(static_cast<uint64_t>(i));
-                break;
+    // Controlled-batch deterministic queue-full: each round submits one batch of
+    // B = cfg.maxWriteQueue + 1 ops. submit() holds qmu_ for the whole batch
+    // (disk_io_driver.cpp:42-69): a batch larger than maxWriteQueue can never be
+    // fully accepted, so queue-full is deterministic -- not a race.
+    const size_t kBatch = static_cast<size_t>(cfg.maxWriteQueue) + 1;
+    for (int i = 0; i < kOps;) {
+        std::vector<fc::io::IoRequest> batch;
+        for (int j = i; j < kOps && batch.size() < kBatch; ++j) {
+            fc::io::IoRequest req;
+            req.kind = fc::io::OpKind::Write;
+            req.fileId = fid;
+            req.offset = static_cast<uint64_t>(j) * kChunk;
+            req.length = kChunk;
+            req.userTag = static_cast<uint64_t>(j);
+            req.data.assign(kChunk, static_cast<uint8_t>(j & 0xFF));
+            batch.push_back(std::move(req));
+        }
+        const size_t want = batch.size();
+        const size_t took = driver.submit(batch);
+        if (took > 0) {
+            outstanding += static_cast<uint64_t>(took) * kChunk;
+            submitted += static_cast<uint32_t>(took);
+            for (int j = i; j < i + static_cast<int>(took); ++j) {
+                acceptedTags.push_back(static_cast<uint64_t>(j));
             }
-            sawQueueFull = true;
-            std::vector<fc::io::IoCompletion> comps;
+            i += static_cast<int>(took);
+        }
+        if (took == want) {
+            continue;  // whole batch accepted: no backpressure this round
+        }
+        sawQueueFull = true;
+        // The client loop shape: on queue-full reap + waitForFile + retry the remainder.
+        std::vector<fc::io::IoCompletion> comps;
+        driver.drainCompletionsForFile(fid, comps);
+        if (comps.empty()) {
+            driver.waitForFile(fid, 20);
             driver.drainCompletionsForFile(fid, comps);
-            if (comps.empty()) {
-                driver.waitForFile(fid, 20);
-                driver.drainCompletionsForFile(fid, comps);
-            }
-            for (const fc::io::IoCompletion& c : comps) {
-                outstanding -= c.requested;
-                ++completed;
-            }
+        }
+        for (const fc::io::IoCompletion& c : comps) {
+            outstanding -= c.requested;
+            ++completed;
         }
     }
     // Drain to completion (same shape as drainFileWritesToCompletion).
