@@ -107,10 +107,41 @@ jobs:
       # Windows-only; log files only (no .git, no env, no payload); the fixed test
       # password is a script constant, not a credential; the artifact name never
       # matches the production package glob, so the 4-package contract is untouched.
+      # [ci-gh-green-until-pass B-②] The artifact uploader only accepts files
+      # under the checkout root, so the USER temp tree (C:) can never be the
+      # path prefix itself when the workspace is on D:. Step 9 therefore records
+      # BOTH roots: FC_WIN_TEMP is now a staging directory inside the workspace
+      # (build/ci-test-logs/win, covered by the build*/ ignore rule) and the
+      # actual $env:TEMP moves to FC_WIN_TEMP_SRC. The next step copies the
+      # matched log files from the TEMP root into the staging directory; the
+      # upload step below keeps its 9 literal path entries unchanged and now
+      # resolves every entry under the checkout root. Copy only, never move.
       - name: Record Windows TEMP root (failure diagnostics)
         if: failure() && runner.os == 'Windows'
         shell: pwsh
-        run: '"FC_WIN_TEMP=$env:TEMP" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8'
+        run: |
+          "FC_WIN_TEMP=$($env:GITHUB_WORKSPACE.Replace('\','/'))/build/ci-test-logs/win" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+          "FC_WIN_TEMP_SRC=$env:TEMP" | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+
+      - name: Stage Windows test logs (failure diagnostics)
+        if: failure() && runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${FC_WIN_TEMP_SRC:?FC_WIN_TEMP_SRC not set by step 9}" "${FC_WIN_TEMP:?FC_WIN_TEMP not set by step 9}"
+          src="$(cygpath -u "$FC_WIN_TEMP_SRC")"      # -> /c/Users/RUNNER~1/AppData/Local/Temp
+          dest="$(cygpath -u "$FC_WIN_TEMP")"         # -> /d/a/FastClone/FastClone/build/ci-test-logs/win
+          shopt -s nullglob; staged=0; failed=0
+          for spec in 'fastclone-onemulti-it-*:out err log' 'fastclone-once-it-*:out err log' 'fastclone-reconnect-it-*:out err'; do
+            tree="${spec%%:*}"; exts="${spec#*:}"
+            for ext in $exts; do for f in "$src"/$tree/logs/*."$ext"; do
+                rel="${f#"$src"/}"                    # keep fastclone-*-it-<rand>/logs/<file>
+                mkdir -p "$dest/$(dirname "$rel")"
+                if cp -f "$f" "$dest/$rel"; then staged=$((staged+1)); else failed=$((failed+1)); echo "::warning::copy failed: $rel"; fi
+            done; done
+          done
+          echo "staged=$staged failed=$failed src=$FC_WIN_TEMP_SRC dest=$FC_WIN_TEMP"
+          [ "$staged" -gt 0 ] || echo "::warning::no diagnostic log matched under FC_WIN_TEMP_SRC"
 
       - name: Upload Windows test logs (failure diagnostics)
         if: failure() && runner.os == 'Windows'
