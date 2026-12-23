@@ -182,7 +182,152 @@ function Write-FcDiag {
                 }
             }
     }
+    # [diag-signal-increment FR-01] Restricted whitelist-only E1/E2 summary -- ONLY the
+    # OS-5b-cli1 / wait-exitcode-timeout failure path. Pure diagnostics: bounded, never
+    # changes the TIMEOUT classification, the throw text or the Stop-Process order.
+    if ($StageTag -eq 'OS-5b-cli1' -and $Reason -eq 'wait-exitcode-timeout') {
+        Write-FcDiagOs5bSummary -LogDir $logDir
+    }
     Write-Host "===== TIMEOUT-DIAG end ====="
+}
+
+# ---------------------------------------------------------------------------
+# [diag-signal-increment FR-02..FR-06] Restricted E1/E2 summary helpers. Pure
+# diagnostics, reached only through the Write-FcDiag guard above. Per-file state:
+# missing / unreadable / empty / ok (ok with zero whitelist hits -> no-match).
+# Hard bounds: tail read <= 262144 B per file (one Seek + one bounded Read), block
+# <= 16 lines and <= 2048 B, no polling, no retries, no external process. Every
+# internal failure degrades to a fixed marker; no path or exception text is printed.
+# ---------------------------------------------------------------------------
+
+function Read-FcDiagTailText {
+    param([string]$Path, [int]$MaxBytes = 262144)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return @{ State = 'missing'; Text = '' } }
+    $text = ''
+    $start = 0
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @{ State = 'missing'; Text = '' } }
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        try {
+            $len = $fs.Length
+            if ($len -le 0) { return @{ State = 'empty'; Text = '' } }
+            $start = [int][Math]::Max(0, $len - $MaxBytes)
+            [void]$fs.Seek($start, [System.IO.SeekOrigin]::Begin)
+            $buf = New-Object byte[] ([int]($len - $start))
+            $read = 0
+            while ($read -lt $buf.Length) {
+                $n = $fs.Read($buf, $read, $buf.Length - $read)
+                if ($n -le 0) { break }
+                $read += $n
+            }
+        } finally { $fs.Dispose() }
+        $text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $read)
+    } catch { return @{ State = 'unreadable'; Text = '' } }
+    # Normalise line endings and keep complete lines only: the fragment cut by the tail
+    # window and a partially written last line are both dropped (never half a line).
+    $text = $text.Replace("`r`n", "`n").Replace("`r", "`n")
+    if ($start -gt 0) {
+        $i = $text.IndexOf("`n")
+        if ($i -lt 0) { return @{ State = 'empty'; Text = '' } }
+        $text = $text.Substring($i + 1)
+    }
+    if (-not $text.EndsWith("`n", [System.StringComparison]::Ordinal)) {
+        $i = $text.LastIndexOf("`n")
+        if ($i -lt 0) { return @{ State = 'empty'; Text = '' } }
+        $text = $text.Substring(0, $i + 1)
+    }
+    if ([string]::IsNullOrWhiteSpace($text)) { return @{ State = 'empty'; Text = '' } }
+    return @{ State = 'ok'; Text = $text }
+}
+
+function Test-FcDiagDenyToken {
+    param([string]$Line)
+    # Barrier 2 deny list: fixed literals compared with IndexOf(OrdinalIgnoreCase), no regex.
+    # These literals are the scanner's own token definitions (they are what is being denied).
+    $tokens = @('--password', 'fc-once-pw', 'password=', 'root=', 'upstream=', 'detail=', 'AppData',
+        'runneradmin', 'RUNNER~1', 'C:\', 'C:/', 'D:\', 'D:/', 'GITHUB_', 'FC_WIN_TEMP',
+        'CategoryInfo', 'FullyQualifiedErrorId', 'Set-Content')
+    foreach ($tok in $tokens) {
+        if ($Line.IndexOf($tok, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    }
+    return $false
+}
+
+function Get-FcDiagOs5bSummary {
+    param([string]$LogDir)
+    $e1 = @{ State = 'missing'; Text = '' }
+    $e2 = @{ State = 'missing'; Text = '' }
+    if (-not [string]::IsNullOrWhiteSpace($LogDir)) {
+        $e1 = Read-FcDiagTailText -Path (Join-Path $LogDir 'os5b-cli1.err')
+        $e2 = Read-FcDiagTailText -Path (Join-Path $LogDir 'os5b-gate.log')
+    }
+    # Barrier 1: whole-line anchored, case-sensitive whitelist (requirements FR-02 P1-P5 / FR-03 G1-G3).
+    $tagAlt = '(init|session_begin|connect_begin|connect_ok|handshake_begin|handshake_ok|aux_begin|aux_end|manifest_req|manifest_end|idle_abort|transfer_end|join_hash|join_delta|join_io|join_dir|sync_done|join_recv|exit)'
+    $rxE1 = '(?m)^(?:' +
+        '\[phase\] tag=' + $tagAlt + '( (rtt_ms|n|code)=[0-9]+)? t_ms=[0-9]+' + '|' +
+        '\[hb\] t_ms=[0-9]+ stage=' + $tagAlt + '|' +
+        '\[wd\] idle_detected idle_ms=[0-9]+ manifest_done=[01] enum=[0-9]+ transferred=[0-9]+ hash_inflight=-?[0-9]+ active_downloads=[0-9]+' + '|' +
+        '\[recv\] shutdown conn=[0-9]+ rc=-?[0-9]+' + '|' +
+        '\[recv\] exit conn=[0-9]+ tid=[0-9]+ reason=(stop|eof|error) err="(recv failed WSA=-?[0-9]+)"' +
+        ')$'
+    $rxE2 = '(?m)^(?:' +
+        'FRAME_GATE_SYNCDONE_FORWARDED upbytes=[0-9]+ sid=[0-9]+' + '|' +
+        'FRAME_GATE_DOWNSTREAM_HALF_CLOSE_SEND downbytes=[0-9]+ sync_done_forwarded=[01] eof=[01]' + '|' +
+        'FRAME_GATE_FINISHED sync_done_forwarded=1 eof=1 downbytes=[0-9]+ upbytes=[0-9]+ tail_discarded=[0-9]+ frames=[0-9]+' +
+        ')$'
+    $opt = [System.Text.RegularExpressions.RegexOptions]::Multiline -bor [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+    $e1Lines = New-Object System.Collections.Generic.List[string]
+    $e2Lines = New-Object System.Collections.Generic.List[string]
+    $e1State = ''
+    $e2State = ''
+    if ($e1.State -ne 'ok') { $e1State = $e1.State }
+    else {
+        $m = [regex]::Matches($e1.Text, $rxE1, $opt)
+        if ($m.Count -eq 0) { $e1State = 'no-match' }
+        else { for ($i = [Math]::Max(0, $m.Count - 8); $i -lt $m.Count; $i++) { $e1Lines.Add($m[$i].Value) } }
+    }
+    if ($e2.State -ne 'ok') { $e2State = $e2.State }
+    else {
+        $m = [regex]::Matches($e2.Text, $rxE2, $opt)
+        if ($m.Count -eq 0) { $e2State = 'no-match' }
+        else { for ($i = [Math]::Max(0, $m.Count - 3); $i -lt $m.Count; $i++) { $e2Lines.Add($m[$i].Value) } }
+    }
+    # Assemble: fixed head/tail, one status line per non-ok file, content lines verbatim.
+    # Byte bound: drop the oldest E1 line first, then the oldest E2 line; fixed markers stay.
+    $head = '===== OS5B-RESTRICTED-DIAG begin stage=OS-5b-cli1 reason=wait-exitcode-timeout ====='
+    $tail = '===== OS5B-RESTRICTED-DIAG end ====='
+    $truncated = $false
+    $all = @()
+    while ($true) {
+        $all = @($head)
+        if ($e1State) { $all += "os5b-cli1.err=<$e1State>" } else { $all += $e1Lines.ToArray() }
+        if ($e2State) { $all += "os5b-gate.log=<$e2State>" } else { $all += $e2Lines.ToArray() }
+        if ($truncated) { $all += '<truncated>' }
+        $all += $tail
+        if ([System.Text.Encoding]::UTF8.GetByteCount(($all -join "`n")) -le 2048) { break }
+        if ($e1Lines.Count -gt 0) { $e1Lines.RemoveAt(0); $truncated = $true }
+        elseif ($e2Lines.Count -gt 0) { $e2Lines.RemoveAt(0); $truncated = $true }
+        else { break }
+    }
+    return $all
+}
+
+function Write-FcDiagOs5bSummary {
+    param([string]$LogDir)
+    $fallback = @('===== OS5B-RESTRICTED-DIAG begin stage=OS-5b-cli1 reason=wait-exitcode-timeout =====',
+        'os5b-cli1.err=<unreadable>', 'os5b-gate.log=<unreadable>', '===== OS5B-RESTRICTED-DIAG end =====')
+    try {
+        $lines = Get-FcDiagOs5bSummary -LogDir $LogDir
+        # Barrier 2: deny-token scan on every assembled line; a hit becomes one fixed marker.
+        foreach ($l in $lines) {
+            if (Test-FcDiagDenyToken -Line $l) { $l = '<redacted>' }
+            Write-Host $l
+        }
+    } catch {
+        # Any internal failure degrades to the fixed 4-line block; exception text is never printed.
+        foreach ($l in $fallback) { Write-Host $l }
+    }
 }
 
 function Stop-AllFastClone {
