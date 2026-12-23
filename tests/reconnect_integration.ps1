@@ -481,7 +481,36 @@ try {
         "--password", $password, "--reconnect-retries", "0",
         "--streams", "1", "--chunk-kb", "1"
     ) -OutLog "$logDir\it3-client.out" -ErrLog "$logDir\it3-client.err"
-    Start-Sleep -Milliseconds 300
+    # [it3-race-fix] The fixed 300ms sleep raced the handshake window (a kill before
+    # manifest_req lands in the handshake catch -> exit 1). Bounded EVENT wait instead: poll
+    # it3-client.err for the code event emitted right AFTER the ManifestRequest was sent
+    # (sync_engine_client.cpp: EmitPhase("manifest_req")), so the disconnect falls into the
+    # mid-sync incomplete-manifest path (exit 3). Hit / early client exit / timeout are
+    # explicit; a timeout is a LOUD failure and never falls through to the server kill.
+    $it3Err   = "$logDir\it3-client.err"
+    $it3Pat   = '\[phase\] tag=manifest_req t_ms='
+    $it3WaitS = [int][Math]::Min(15, (Get-FcRemainingSec))
+    if ($it3WaitS -le 0) { throw "GLOBAL-DEADLINE exceeded at stage='IT-3/manifest-req'" }
+    $it3Seen = $false
+    $it3T0   = [DateTime]::UtcNow
+    $it3Dl   = $it3T0.AddSeconds($it3WaitS)
+    while ([DateTime]::UtcNow -lt $it3Dl) {
+        if (Select-String -Path $it3Err -Pattern $it3Pat -Quiet -ErrorAction SilentlyContinue) {
+            $it3Seen = $true
+            break
+        }
+        if ($cli3.HasExited) { break }
+        Start-Sleep -Milliseconds 200
+    }
+    if (-not $it3Seen -and $cli3.HasExited) {
+        $it3Seen = Select-String -Path $it3Err -Pattern $it3Pat -Quiet -ErrorAction SilentlyContinue
+    }
+    if (-not $it3Seen) {
+        Write-FcDiag -StageTag "IT-3/no-manifest-req" -Reason "no-manifest-req" -TimeoutSec $it3WaitS `
+            -Proc $cli3 -OutLog "$logDir\it3-client.out" -ErrLog $it3Err
+        throw "IT-3: no [phase] tag=manifest_req in it3-client.err within ${it3WaitS}s (client_exited=$($cli3.HasExited)); refusing to kill server in the handshake window (loud failure)"
+    }
+    Write-Host "  IT-3 event=manifest_req observed after $([int](([DateTime]::UtcNow - $it3T0).TotalMilliseconds))ms -> killing server pid=$($srv4.Id)"
     Stop-Process -Id $srv4.Id -Force
     Start-Sleep -Seconds 2
     if (-not $cli3.WaitForExit(20000)) {
